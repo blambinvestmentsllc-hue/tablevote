@@ -4,7 +4,9 @@ const rootPath=pages?'/tablevote/':'/';
 const apiOrigin=pages?'https://tablevote.bradford-lamb.chatgpt.site':'';
 const code=pages?new URLSearchParams(location.search).get('room')?.match(/^[\w-]{16}$/)?.[0]:location.pathname.match(/^\/r\/([\w-]{16})\/?$/)?.[1];
 const roomPath=code=>pages?rootPath+'?room='+encodeURIComponent(code):'/r/'+code;
-const storage='tablevote:'+code;
+const storage='tablevote:'+code, accountStorage='tablevote:account-session';
+let acct=null, accountEnabled=false, profile=null, favorites=[];
+try{acct=JSON.parse(sessionStorage.getItem(accountStorage)??'null')}catch{}
 const get=k=>{try{return localStorage.getItem(k)}catch{return null}};
 const put=(k,v)=>{try{localStorage.setItem(k,v);return true}catch{return false}};
 const del=k=>{try{localStorage.removeItem(k)}catch{}};
@@ -18,21 +20,103 @@ async function api(path,{data,auth=secret}={}){
 }
 function tell(s){announce.textContent=s}
 function errorIn(el,s){el.textContent=s;el.hidden=!s;tell(s)}
+function keepAccount(session){
+ acct=session;
+ try{if(session)sessionStorage.setItem(accountStorage,JSON.stringify(session));else sessionStorage.removeItem(accountStorage)}catch{}
+}
+async function signedRequest(path,data){
+ if(!acct?.idToken)throw Error('Sign in to access your saved favorites.');
+ try{return await api(path,{data,auth:acct.idToken})}catch(e){
+  if(e.status!==401||!acct?.refreshToken)throw e;
+  const fresh=await api('/account/refresh',{data:{refreshToken:acct.refreshToken},auth:null});
+  keepAccount(fresh);return api(path,{data,auth:fresh.idToken});
+ }
+}
+async function loadProfile(){
+ profile=await signedRequest('/account/profile');favorites=profile.username?(await signedRequest('/account/favorites')).favorites:[];
+}
+function syncAccount(){
+ const b=document.querySelector('#account-open'),option=document.querySelector('#local-option'),form=document.querySelector('#new');
+ if(!b)return;
+ b.hidden=!accountEnabled;b.textContent=profile?.username?'My favorites':'Account';
+ option.hidden=!profile?.username;option.querySelector('input').disabled=!profile?.username;
+ if(!profile?.username&&form.elements.mode.value==='favorites'){form.querySelector('[value=zip]').checked=true;form.dispatchEvent(new Event('change'));}
+ populateFavorites();
+}
+function populateFavorites(){
+ const field=document.querySelector('#local-favorites');if(!field)return;
+ const chosen=new Set([...field.querySelectorAll('input:checked')].map(x=>x.value));
+ field.innerHTML=favorites.length>=2?`<legend>Choose 2–16 of your favorites</legend><div class="save-list">${favorites.map(f=>`<label><input name="favorite" type="checkbox" value="${esc(f.id)}"${chosen.has(f.id)?' checked':''}> ${esc(f.name)}</label>`).join('')}</div>`:'<legend>Saved favorites</legend><p class="tiny">Save at least two restaurants under My favorites.</p>';
+}
+function openAccount(){
+ const d=document.querySelector('#account-dialog');
+ let view=acct?'manage':'login', note='', error='', waiting=false;
+ const renderAccount=()=>{
+  const fields={
+   login:'<label>Username or email<input name="login" required autocomplete="username"></label><label>Password<input name="password" type="password" required maxlength="128" autocomplete="current-password"></label>',
+   signup:'<label>Email<input name="email" type="email" required autocomplete="email"></label><label>Password<input name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></label><p class="tiny">Use at least 12 characters. Verify your email, then choose a username.</p>',
+   reset:'<label>Email<input name="email" type="email" required autocomplete="email"></label>',
+   profile:'<label>Username<input name="username" required minlength="3" maxlength="24" pattern="[A-Za-z][A-Za-z0-9_]{2,23}" autocomplete="username" placeholder="e.g. taco_fan"></label>',
+   manage:'<label>Restaurant name<input name="name" maxlength="96" required placeholder="e.g. Your favorite taco spot"></label><label>Cuisine (optional)<input name="cuisine" maxlength="50"></label>'
+  };
+  const terms={login:['Sign in','Sign in'],signup:['Create an account','Send verification email'],reset:['Reset your password','Send reset email'],profile:['Choose a username','Save username'],manage:['My favorites','Save restaurant']};
+  if(view==='manage'&&acct&&profile&&!profile.username)view='profile';
+  d.innerHTML=`<section class="panel form account-panel"><div class="account-heading"><h2 id="account-title">${terms[view][0]}</h2><button id="account-close" type="button" class="button quiet" aria-label="Close accounts">Close</button></div>
+   ${view==='manage'?'<p class="tiny">Save local places here, then choose Local favorites when you start a room. Your favorites stay private until you add them to a room.</p>':''}
+   <p class="tiny" role="status"${note?'':' hidden'}>${esc(note)}</p><p class="error" role="alert"${error?'':' hidden'}>${esc(error)}</p>
+   <form id="account-action" class="form">${fields[view]}<button class="button primary" type="submit"${waiting?' disabled':''}>${terms[view][1]}</button></form>
+   ${view==='login'?'<div class="account-links"><button type="button" class="button quiet" data-account-view="signup">Create an account</button><button type="button" class="button quiet" data-account-view="reset">Forgot password?</button></div>':''}
+   ${view==='signup'||view==='reset'?'<button type="button" class="button quiet" data-account-view="login">Back to sign in</button>':''}
+   ${view==='manage'?`<ul class="favorites-list">${favorites.map(f=>`<li><span><strong>${esc(f.name)}</strong><small>${esc(f.cuisine)}</small></span><button type="button" class="button quiet" data-remove="${esc(f.id)}" aria-label="Remove ${esc(f.name)}">Remove</button></li>`).join('')}</ul>`:''}
+   ${acct?'<button type="button" class="button quiet" id="account-signout">Sign out</button>':''}
+   </section>`;
+  d.querySelector('#account-close').onclick=()=>d.close();
+  d.querySelectorAll('[data-account-view]').forEach(b=>b.onclick=()=>{view=b.dataset.accountView;error='';note='';renderAccount()});
+  const signout=d.querySelector('#account-signout');
+  if(signout)signout.onclick=()=>{keepAccount(null);profile=null;favorites=[];syncAccount();d.close();tell('Signed out.')};
+  const form=d.querySelector('#account-action');
+  form.onsubmit=async e=>{
+   e.preventDefault();if(waiting)return;waiting=true;
+   const button=form.querySelector('button'),inputs=Object.fromEntries(new FormData(form)),active=view;
+   button.disabled=true;error='';note='';
+   try{
+    if(active==='login'){keepAccount(await api('/account/login',{data:inputs,auth:null}));await loadProfile();view='manage';}
+    else if(active==='signup'){await api('/account/signup',{data:inputs,auth:null});view='login';note='Check your inbox to verify your email, then sign in.';}
+    else if(active==='reset'){await api('/account/reset',{data:inputs,auth:null});view='login';note='If that email has an account, you’ll get a reset link.';}
+    else if(active==='profile'){profile=await signedRequest('/account/profile',inputs);view='manage';note='Username saved. Add a favorite to get started.';}
+    else {favorites=(await signedRequest('/account/favorites',inputs)).favorites;note=inputs.name+' saved.';}
+    syncAccount();
+   }catch(e){error=e.message||'Couldn’t complete that action.';}
+   finally{waiting=false;renderAccount();}
+  };
+  d.querySelectorAll('[data-remove]').forEach(b=>b.onclick=async()=>{if(waiting)return;waiting=true;b.disabled=true;error='';note='';
+   try{favorites=(await signedRequest('/account/favorites/remove',{id:b.dataset.remove})).favorites;syncAccount();note='Favorite removed.'}
+   catch(e){error=e.message}finally{waiting=false;renderAccount()}
+  });
+ };
+ renderAccount();d.showModal();
+}
+async function checkAccount(){
+ try{accountEnabled=(await api('/account/available',{auth:null})).enabled;if(accountEnabled&&acct)await loadProfile();}
+ catch(e){if(e.status===401){keepAccount(null);profile=null;favorites=[];}}
+ syncAccount();
+}
 function landing(){
- app.innerHTML=`<section class="hero"><div class="herocopy"><span class="upper kicker"><i></i> PICK A PLACE. KEEP THE PEACE.</span><h1>Good food.<br><em>Great company.</em></h1><p class="subtitle">Dinner plans without the 47-message group chat. Swipe on real places nearby and let the whole table pick.</p><div class="herolinks"><a href="#start" class="button primary">Start a table ${icon('arrow')}</a><button id="demo" class="button quiet">Try a solo demo</button><button id="share-site" class="button quiet" type="button">Share TableVote</button></div><div id="share-link" class="share-link" hidden><label>Homepage link<input id="share-url" readonly></label></div><div class="rulestrip"><span><b>01</b> Pick an area</span><span><b>02</b> Share the link</span><span><b>03</b> Find a match</span></div></div><div class="heroimage" role="img" aria-label="A warmly lit dinner table with pasta, tacos and cocktails"><span class="photoindex upper">THE ART OF GOING OUT</span><span class="seal">${icon('star')}<b>THE<br>GOOD<br>STUFF</b></span><div class="photobottom"><span>Tonight’s special</span><strong>Everybody eats.</strong></div></div></section>
+ app.innerHTML=`<section class="hero"><div class="herocopy"><span class="upper kicker"><i></i> PICK A PLACE. KEEP THE PEACE.</span><h1>Good food.<br><em>Great company.</em></h1><p class="subtitle">Dinner plans without the 47-message group chat. Swipe on real places nearby and let the whole table pick.</p><div class="herolinks"><a href="#start" class="button primary">Start a table ${icon('arrow')}</a><button id="demo" class="button quiet">Try a solo demo</button><button id="share-site" class="button quiet" type="button">Share TableVote</button><button id="account-open" class="button quiet" type="button" hidden>Account</button></div><div id="share-link" class="share-link" hidden><label>Homepage link<input id="share-url" readonly></label></div><div class="rulestrip"><span><b>01</b> Pick an area</span><span><b>02</b> Share the link</span><span><b>03</b> Find a match</span></div></div><div class="heroimage" role="img" aria-label="A warmly lit dinner table with pasta, tacos and cocktails"><span class="photoindex upper">THE ART OF GOING OUT</span><span class="seal">${icon('star')}<b>THE<br>GOOD<br>STUFF</b></span><div class="photobottom"><span>Tonight’s special</span><strong>Everybody eats.</strong></div></div></section>
  <section class="setup" id="start" aria-labelledby="setup-title"><div><span class="upper kicker"><i></i> THE INVITATION</span><h2 id="setup-title">Set the table.</h2><p>You choose the radius. Everyone gets the same deck. The place with the most yes votes wins.</p><p class="tiny">No account needed. Only the host sets the search location.</p></div>
  <form id="new" class="panel form"><div class="formgrid"><label>Event<input name="title" maxlength="65" placeholder="Friday night dinner" required></label><label>Your name<input name="name" maxlength="26" placeholder="Sam" required></label></div>
  <label>People, including you<select name="size">${[2,3,4,5,6,7,8,9,10,11,12].map(n=>'<option'+(n===4?' selected':'')+'>'+n+'</option>').join('')}</select></label>
- <fieldset><legend>Find restaurants by</legend><div class="segment"><label><input type="radio" name="mode" value="zip" checked><span>ZIP code</span></label><label><input type="radio" name="mode" value="gps"><span>My location</span></label><label><input type="radio" name="mode" value="custom"><span>My own list</span></label></div></fieldset>
+ <fieldset><legend>Find restaurants by</legend><div class="segment"><label><input type="radio" name="mode" value="zip" checked><span>ZIP code</span></label><label><input type="radio" name="mode" value="gps"><span>My location</span></label><label><input type="radio" name="mode" value="custom"><span>My own list</span></label><label id="local-option" hidden><input type="radio" name="mode" value="favorites" disabled><span>Local favorites</span></label></div></fieldset>
  <div id="zip" class="formgrid"><label>U.S. ZIP code<input name="zip" inputmode="numeric" autocomplete="postal-code" maxlength="5" pattern="[0-9]{5}" placeholder="77584" required></label><label>Radius<select name="radius"><option value="1">1 mile</option><option value="3" selected>3 miles</option><option value="5">5 miles</option><option value="10">10 miles</option><option value="15">15 miles</option></select></label></div>
  <div id="gps" hidden><button id="locate" type="button" class="button outline">${icon('pin')} Allow location</button><p class="tiny" id="gps-note">Your browser asks first. Precise location isn’t stored or shown to friends.</p></div>
  <label id="custom" hidden>Restaurant names, one per line<textarea name="picks" rows="4" maxlength="3800" placeholder="Rose & Rye | Italian&#10;The Corner Table | American"></textarea><span class="tiny">2–12 names. Add an optional cuisine after a | symbol.</span></label>
- <p id="form-error" class="error" role="alert" hidden></p><button class="button primary full" type="submit">Create room ${icon('arrow')}</button><span class="tiny">Invites expire after 7 days. GPS requires HTTPS or localhost. Distance is straight-line, not drive time.</span></form></section>`;
+ <fieldset id="local-favorites" hidden></fieldset><p id="form-error" class="error" role="alert" hidden></p><button class="button primary full" type="submit">Create room ${icon('arrow')}</button><span class="tiny">Invites expire after 7 days. GPS requires HTTPS or localhost. Distance is straight-line, not drive time.</span></form></section><dialog id="account-dialog" aria-labelledby="account-title"></dialog>`;
  let coords=null;
  const form=document.querySelector('#new');
  const toggle=()=>{
    const mode=form.elements.mode.value;
-   document.querySelector('#zip').hidden=mode==='custom'; form.elements.zip.closest('label').hidden=mode!=='zip';form.elements.zip.required=mode==='zip';form.elements.zip.disabled=mode!=='zip';
+   document.querySelector('#zip').hidden=mode==='custom'||mode==='favorites';
+   document.querySelector('#local-favorites').hidden=mode!=='favorites'; form.elements.zip.closest('label').hidden=mode!=='zip';form.elements.zip.required=mode==='zip';form.elements.zip.disabled=mode!=='zip';
    document.querySelector('#gps').hidden=mode!=='gps';document.querySelector('#custom').hidden=mode!=='custom';form.elements.picks.required=mode==='custom';form.elements.picks.disabled=mode!=='custom';
  };
  form.addEventListener('change',toggle);toggle();
@@ -42,11 +126,14 @@ function landing(){
  };
  form.onsubmit=async e=>{
   e.preventDefault();const x=Object.fromEntries(new FormData(form));const submit=form.querySelector('button[type=submit]'),err=document.querySelector('#form-error');
+  const favoriteIds=x.mode==='favorites'?new FormData(form).getAll('favorite'):[];
+  if(x.mode==='favorites'&&(favoriteIds.length<2||favoriteIds.length>16))return errorIn(err,'Choose 2–16 saved restaurants.');
   if(x.mode==='gps'&&!coords)return errorIn(err,'Allow location first, or choose ZIP code.');
   if(!put('tablevote:check','1'))return errorIn(err,'Enable browser storage before starting a table so your seat is not lost.');del('tablevote:check');
   submit.disabled=true;submit.textContent=x.mode==='custom'?'Setting the table…':'Finding restaurants…';errorIn(err,'');
   try{
-   const r=await api('/rooms',{data:{...x,size:+x.size,radius:+x.radius,...(x.mode==='gps'?coords:{})}});
+   const data={...x,size:+x.size,radius:+x.radius,...(x.mode==='gps'?coords:{}),...(x.mode==='favorites'?{favoriteIds}:{})};
+   const r=x.mode==='favorites'?await signedRequest('/rooms',data):await api('/rooms',{data});
    const key='tablevote:'+r.room.code;if(!put(key,r.secret)){history.replaceState(null,'',roomPath(r.room.code));secret=r.secret;room=r.room;try{sessionStorage.setItem(key,r.secret)}catch{};window.location.replace(roomPath(r.room.code)+'#storage');return;}
    location.href=roomPath(r.room.code);
   }catch(e){errorIn(err,e.message);submit.disabled=false;submit.innerHTML='Create room '+icon('arrow')}
@@ -61,6 +148,7 @@ function landing(){
   const wrapper=document.querySelector('#share-link'),field=document.querySelector('#share-url');
   wrapper.hidden=false;field.value=url;field.focus();field.select();tell('Select and copy the homepage link.');
  };
+ document.querySelector('#account-open').onclick=openAccount;syncAccount();checkAccount();
  document.querySelector('#demo').onclick=()=>{sim={i:0,score:{}};sandbox()};
 }
 function shell(markup){app.innerHTML='<section class="roomlayout">'+markup+'</section>'}
